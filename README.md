@@ -1,66 +1,116 @@
-# rdbg — remote debugging agent over a cloudflared tunnel
+# rdbg
 
-`rdbg` gives an AI agent (or you) a shell on a machine you need to debug, without opening
-any inbound port on that machine:
+**Remote debugging for AI agents and humans.** `rdbg` gives you a shell, file transfer and
+system info on a remote machine, without opening any inbound port on it. The target
+dials *out* to a relay you control, and all traffic is end-to-end encrypted.
 
-1. `rdbg up` starts a local relay (admin surface bound to 127.0.0.1) and a **cloudflared
-   quick tunnel** (or uses a named tunnel you already have).
-2. It prints **one-liners** for Linux/macOS and Windows. Paste one on the target — the
-   agent is downloaded from the tunnel, runs as the current user, and dials *out* to the
-   tunnel. Every target gets its **own short key** (6 chars by default; set
-   `RDBG_KEY_CHARS=22` for 128-bit); the one-liner carries **only the key**
-   (the bootstrap scripts are public and contain no secrets, and the target id is derived
-   one-way from the key). WebSocket payloads are **end-to-end encrypted** (AES-256-GCM)
-   with a key that never passes through Cloudflare.
-3. The controller (CLI, usable by an AI agent) lists the session and gains structured
-   CLI access: `exec`, interactive `attach` (PTY), file `get`/`put`, `info`.
-4. `rdbg cleanup <session>` kills child processes, scrubs shell-history lines that
-   mention the session (token, tunnel host, bootstrap/connect command), deletes the
-   agent binary and its temp directory, and revokes **that target's** token.
-5. `rdbg down` stops the relay and tunnel.
+- Works on Linux, macOS and Windows targets (amd64 and arm64).
+- One pasted line on the target starts a session. One command removes every trace.
+- Ships an **MCP server** (`rdbg mcp`), so Claude Code, Codex and other AI harnesses can use it as native tools.
 
-Use only on machines you own or are explicitly authorized to debug.
+> Use only on machines you own or are explicitly authorized to debug. The one-liner is
+> remote code execution by design.
 
-## Using from AI harnesses (Claude Code, Codex, ...)
+## Contents
 
-`rdbg` is a plain CLI, and `rdbg mcp` exposes it as a Model Context Protocol stdio server so agent
-harnesses get native tools instead of raw shell commands. MCP tools: `rdbg_ls`, `rdbg_info`,
-`rdbg_exec`, `rdbg_get`, `rdbg_put`, `rdbg_cleanup`, `rdbg_token_add`, `rdbg_up`.
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Use from AI harnesses](#use-from-ai-harnesses-claude-code-codex-)
+- [How it works](#how-it-works)
+- [Command reference](#command-reference)
+- [Cleanup](#cleanup)
+- [Security model](#security-model)
+- [Platform notes](#platform-notes)
+- [Container mode](#container-mode-hosted-relay)
+- [Source layout](#source-layout) · [Limitations](#limitations--ideas)
 
-Register once (user/global scope — `rdbg` is symlinked into `~/.local/bin`):
+## Install
+
+Requires Docker (the Go toolchain runs in a container, so nothing is installed on the host).
 
 ```bash
-claude mcp add --scope user rdbg -- /path/to/rdbg mcp
-codex mcp add rdbg -- /path/to/rdbg mcp
+git clone https://github.com/prisonerr627/rdbg.git && cd rdbg
+
+# build: produces ./rdbg (embeds all 6 agent binaries) and dist/rdbg-<os>-<arch>
+docker run --rm -v "$PWD":/src -w /src -v rdbg-gomod:/go/pkg/mod golang:1.23 bash ./build.sh
+
+# put it on your PATH
+install -m 755 rdbg ~/.local/bin/rdbg
+rdbg help
 ```
 
-Project-scoped `.mcp.json` (Claude Code, commit it with the project):
+You also need [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
+on the controller machine for the default quick tunnel.
+
+## Quick start
+
+```bash
+# 1) start the relay and a tunnel; this prints one-liners
+rdbg up
+
+#   tunnel : https://<random>.trycloudflare.com
+#   admin  : http://127.0.0.1:8787 (local only)
+#   Linux/macOS:        curl -fsSL https://<tunnel>/s|sh -s -- <key>
+#   Windows PowerShell: $k='<key>';iex(irm https://<tunnel>/p)
+
+# 2) paste the matching one-liner on the target machine, then:
+rdbg ls                                              # list connected sessions
+rdbg info   <session>
+rdbg exec   <session> "systemctl status nginx --no-pager"
+rdbg exec   --timeout 30s -s bash <session> "tail -n 200 /var/log/syslog"
+rdbg attach <session>                                # interactive shell; Ctrl-] detaches
+rdbg get    <session> /var/log/syslog ./syslog       # download
+rdbg put    <session> ./fix.sh /tmp/fix.sh           # upload
+
+# 3) more machines: give each its own key so you can revoke them separately
+rdbg token add win-pc        # prints one-liners for that target
+rdbg token ls
+rdbg token rm win-pc
+
+# 4) finish: remove the agent from the target, then stop the relay
+rdbg cleanup <session>
+rdbg down
+```
+
+## Use from AI harnesses (Claude Code, Codex, ...)
+
+`rdbg mcp` runs a Model Context Protocol stdio server. The harness gets these tools instead
+of raw shell commands: `rdbg_up`, `rdbg_ls`, `rdbg_info`, `rdbg_exec`, `rdbg_get`,
+`rdbg_put`, `rdbg_cleanup`, `rdbg_token_add`.
+
+Make sure `rdbg` is on your `PATH` (see [Install](#install)), then register it once:
+
+```bash
+claude mcp add --scope user rdbg -- rdbg mcp     # Claude Code
+codex  mcp add rdbg -- rdbg mcp                  # Codex
+```
+
+Or add it to a project's `.mcp.json` (Claude Code):
 
 ```json
 {
   "mcpServers": {
-    "rdbg": { "command": "/path/to/rdbg", "args": ["mcp"] }
+    "rdbg": { "command": "rdbg", "args": ["mcp"] }
   }
 }
 ```
 
-CLI fallback without MCP: allow `Bash(rdbg:*)` in Claude Code permissions and paste this into
-`CLAUDE.md`:
+**Without MCP:** allow `Bash(rdbg:*)` in your Claude Code permissions and add this to `CLAUDE.md`:
 
 ```markdown
 ## Remote debugging (rdbg)
-- Start or reuse the relay: `rdbg up --hostname debug.example.com --bind 100.x.y.z`
-  (prints the one-liner to paste on the target machine) — MCP tool `rdbg_up`.
-- `rdbg ls` → session id · `rdbg info <id>` · `rdbg exec <id> "command"` ·
-  `rdbg get|put <id> …` · `rdbg attach <id>` (interactive, needs a TTY).
-- When done: `rdbg cleanup <id>` (scrubs the target, revokes the target key), then `rdbg down`.
+- Start or reuse the relay: `rdbg up` (prints the one-liner to paste on the target).
+  For a named tunnel: `rdbg up --hostname debug.example.com`.
+- `rdbg ls` lists sessions. Then `rdbg info <id>`, `rdbg exec <id> "command"`,
+  `rdbg get|put <id> ...`. `rdbg attach <id>` is interactive and needs a TTY.
+- When done: `rdbg cleanup <id>` (scrubs the target and revokes its key), then `rdbg down`.
 - Only paste the one-liner on machines the user owns.
 ```
 
-Every MCP tool shells out to the same `rdbg` binary, so state stays in `~/.rdbg/state.json` and the
-controller host is the machine running the harness.
+Every MCP tool calls the same `rdbg` binary. State lives in `~/.rdbg/state.json`, and the
+controller is the machine that runs the harness.
 
-## Architecture
+## How it works
 
 ```mermaid
 flowchart LR
@@ -68,7 +118,7 @@ flowchart LR
         CLI["Controller CLI<br/>rdbg exec / attach / get / put"]
         RELAY["Relay<br/>127.0.0.1:8787"]
         CF["cloudflared tunnel"]
-        CLI -- "local admin key" --> RELAY
+        CLI -->|"local admin key"| RELAY
         RELAY --- CF
     end
 
@@ -78,255 +128,186 @@ flowchart LR
         AGENT["rdbg agent<br/>runs as current user"]
     end
 
-    CF <-- "HTTPS / WSS" --> EDGE
-    AGENT -- "outbound only, no open port<br/>AES-256-GCM frames" --> EDGE
+    CF <-->|"HTTPS / WSS"| EDGE
+    AGENT -->|"outbound only, no open port<br/>AES-256-GCM frames"| EDGE
 ```
 
-**How a session works**
-
-1. **Start:** `rdbg up` runs the relay on your machine and opens a Cloudflare tunnel to it.
-2. **Connect:** you paste the printed one-liner on the target. It downloads the agent from the
-   tunnel and the agent dials *out* to the tunnel, so the target needs no inbound port.
-3. **Control:** the controller CLI (or an AI agent) sends commands to the relay on
-   `127.0.0.1`. The relay forwards them to the agent and streams the output back.
-4. **Encryption:** traffic between relay and agent is encrypted end to end with the
-   per-target key. The key is only in the one-liner, so Cloudflare cannot read it.
+1. **Start:** `rdbg up` runs the relay on `127.0.0.1` and opens a Cloudflare tunnel to it
+   (a quick tunnel, or a named tunnel you already have).
+2. **Connect:** you paste the one-liner on the target. It downloads the agent from the
+   tunnel and the agent dials *out*, so the target needs no inbound port.
+3. **Control:** the controller CLI (or an AI agent) talks to the relay on `127.0.0.1`.
+   The relay forwards commands to the agent and streams the output back.
+4. **Encrypt:** relay and agent traffic is encrypted end to end with a per-target key.
+   The key is only in the one-liner, so Cloudflare cannot read it.
 5. **Clean up:** `rdbg cleanup <session>` removes the agent and revokes its key.
 
-- **Relay** (`/ws/client`, `/ws/control`, `/api/*`, `/s`, `/p`, `/bin/…`): holds the target
-  registry (id + key + label per target), authenticates agents, decrypts their frames,
-  and bridges messages between the agent and controller WebSockets. It serves the public
-  bootstrap scripts (`/s` shell, `/p` PowerShell — generic, no secrets) and embeds the 6
-  agent binaries (linux/darwin/windows × amd64/arm64) at `/bin/<os>/<arch>` so the
-  one-liner has nothing to fetch from the internet.
-- **End-to-end encryption**: every agent↔relay application message is a binary frame
-  `nonce(12) || AES-256-GCM(ciphertext)` with a random nonce per frame. The key is
-  `HKDF-SHA256(ikm = target key, salt = derived target id, info = "rdbg-e2e-v1")`. The
-  **key never travels through the tunnel**: it is generated by the relay, printed only in
-  the one-liner on your machine, and passed to the bootstrap script as an argument
-  (`sh -s -- <key>`, PowerShell `$k` variable / scriptblock arg). The relay rejects
-  plaintext text frames and undecryptable frames with WebSocket close code 1008.
-  What Cloudflare can see: the generic bootstrap script, the agent binary, and encrypted
-  binary WebSocket frames. Without the key it can neither connect as an agent nor read or
-  forge session traffic.
-- **Admin endpoints are local-only**: any request carrying `CF-Connecting-IP` /
-  `X-Forwarded-For` (i.e. arriving through cloudflared) is rejected with 403, and the admin
-  key is never included in bootstrap scripts or one-liners.
-- **Wire protocol**: one JSON envelope (`Msg`) (plaintext on the local controller link,
-  encrypted on the agent link); binary payloads (stdout/stderr, PTY bytes, file chunks)
-  are base64 inside it. WebSocket ping/pong every 20 s keeps the Cloudflare connection
-  alive.
-- **Agent** (`rdbg connect`): exec via `sh -c` on Unix (bash/zsh/sh selectable) or
-  PowerShell by default on Windows (`cmd`, `pwsh` selectable), streaming stdout/stderr,
-  propagating exit codes, killing the process group on timeout. PTY sessions use
-  `creack/pty` on Unix and **ConPTY** on Windows. Reconnects for up to 3 minutes after a drop (also covers the short DNS propagation delay of a fresh quick-tunnel hostname).
+Components:
 
-## Quick start
+- **Relay** (`/ws/client`, `/ws/control`, `/api/*`, `/s`, `/p`, `/bin/...`): keeps the target
+  registry (id + key + label), authenticates agents, decrypts their frames and bridges them
+  to the controller. It serves the public bootstrap scripts (`/s` shell, `/p` PowerShell,
+  no secrets) and embeds the 6 agent binaries at `/bin/<os>/<arch>`.
+- **Agent** (`rdbg connect`): runs commands with `sh -c` on Unix (bash/zsh/sh selectable)
+  or PowerShell on Windows (`cmd`, `pwsh` selectable). It streams stdout/stderr, returns
+  exit codes and kills the process group on timeout. PTY sessions use `creack/pty` on Unix
+  and ConPTY on Windows. It reconnects for up to 3 minutes after a drop.
+- **Wire protocol:** one JSON envelope (`Msg`), plaintext on the local controller link and
+  encrypted on the agent link. Binary payloads are base64 inside it. A WebSocket ping every
+  20 s keeps the tunnel alive.
 
-```bash
-# 0) build (Go toolchain runs in Docker, nothing installed on the host)
-docker run --rm -v "$PWD":/src -w /src -v rdbg-gomod:/go/pkg/mod golang:1.23 bash ./build.sh
-# → ./rdbg (45 MB, embeds all 6 agents) + dist/rdbg-<os>-<arch>[.exe]
-
-# 1) start a debug session
-./rdbg up
-
-rdbg is up — paste one line on each machine you want to debug
-
-  tunnel : https://facility-shirt-coins-alpha.trycloudflare.com
-  admin  : http://127.0.0.1:8787 (local only)   targets: rdbg token ls
-
-target "default"  id hM2j4mKyrTw  key 73QnnjdEmAEMtvQb3VPu1A   (key = encryption key, never sent through Cloudflare)
-
-Linux/macOS:
-  curl -fsSL https://…/s|sh -s -- <key>
-
-Windows PowerShell:
-  $k='<key>';iex(irm https://…/p)
-
-# 2) paste the one-liner on the target, then:
-./rdbg ls
-./rdbg info  4a217040
-./rdbg exec  4a217040 "systemctl status nginx --no-pager"
-./rdbg exec  --timeout 30s -s bash 4a217040 "tail -n 200 /var/log/syslog"
-./rdbg attach 4a217040                 # interactive PTY shell; Ctrl-] detaches (kills remote shell)
-
-# 2b) more machines? give each its own target (its own token + key):
-./rdbg token add win-pc                # prints one-liners for that target
-./rdbg token ls                        # label | token(prefix) | key(prefix) | sessions | created
-./rdbg token one win-pc                # reprint its one-liners
-./rdbg token rm win-pc                 # revoke just that target (closes its sessions)
-
-# 3) finish
-./rdbg cleanup 4a217040
-./rdbg down
-```
-
-### Options
+## Command reference
 
 | Command | Notes |
 |---|---|
-| `rdbg up [--port 8787] [--hostname debug.example.com] [--bind ADDR] [--foreground]` | Quick tunnel by default. `--hostname` skips cloudflared and uses an existing named tunnel whose public hostname forwards to this relay on port 8787 (Cloudflare dashboard: Networks → Tunnels → Public hostname, or API); the one-liners then use that hostname. If the tunnel targets a tailnet/LAN address (e.g. `http://100.x.y.z:8787`), pass `--bind 100.x.y.z` so the relay also listens there (127.0.0.1 stays up for the local controller). Runs detached; logs in `~/.rdbg/relay.log`, state in `~/.rdbg/state.json`. Idempotent: re-running prints the banner for a live target (mints a fresh one if all were revoked). |
-| `rdbg token add [label]` | Creates a new target (new key + derived id) and prints its one-liners. Labels are unique; a random `target-xxxx` label is used when omitted. |
-| `rdbg token ls [-show]` | Lists targets: label, id (derived, masked unless `--show`), key (masked unless `--show`), session count, age. |
-| `rdbg token one <label\|token>` | Re-prints the bootstrap one-liners for a target. |
-| `rdbg token rm <label\|token>` | Revokes one target, closes its sessions and drops its key. Other targets are unaffected. |
-| `rdbg ls [-json]` | Lists sessions (`SESSION TARGET PLATFORM HOST USER PID CONNECTED EXE`). |
+| `rdbg up [--port 8787] [--hostname H] [--bind ADDR] [--foreground]` | Start the relay and a tunnel. Quick tunnel by default. `--hostname` uses an existing named tunnel whose public hostname forwards to this relay on port 8787. If that tunnel points at a tailnet or LAN address, add `--bind <that address>` so the relay listens there too (127.0.0.1 stays up). Runs detached. Logs: `~/.rdbg/relay.log`. State: `~/.rdbg/state.json`. Re-running prints the banner for a live target. |
+| `rdbg token add [label]` | Create a new target (new key and id) and print its one-liners. Labels are unique. |
+| `rdbg token ls [-show]` | List targets: label, id, key (masked unless `-show`), sessions, age. |
+| `rdbg token one <label\|token>` | Reprint a target's one-liners. |
+| `rdbg token rm <label\|token>` | Revoke one target and close its sessions. Others are unaffected. |
+| `rdbg ls [-json]` | List sessions (`SESSION TARGET PLATFORM HOST USER PID CONNECTED EXE`). |
 | `rdbg info [-json] <session>` | OS/arch, host, user, kernel, shell, home, root, pid, exe. |
-| `rdbg exec [-s shell] [--cwd dir] [--timeout 120s] [--stdin text] <session> <cmd…>` | Streams stdout→stdout, stderr→stderr, exits with the remote exit code; timeout → 124. |
-| `rdbg attach [-s shell] <session>` | Raw PTY; resize (SIGWINCH) forwarded; `Ctrl-]` detaches and closes the remote shell. |
-| `rdbg get <session> <remote> [local]` | Chunked download; `.part` file until complete. |
-| `rdbg put <session> <local> <remote>` | Chunked upload; creates parent dirs. |
-| `rdbg cleanup <session>` | Kills child procs + PTYs, scrubs history, removes agent + temp dir, revokes that target's token. Prints a report. |
-| `rdbg down [--force]` | Stops relay + cloudflared. Refuses while sessions are connected unless `--force`. |
+| `rdbg exec [-s shell] [--cwd dir] [--timeout 120s] [--stdin text] <session> <cmd...>` | Streams stdout and stderr, exits with the remote exit code. A timeout exits with 124. |
+| `rdbg attach [-s shell] <session>` | Interactive PTY. Resize is forwarded. `Ctrl-]` detaches and closes the remote shell. |
+| `rdbg get <session> <remote> [local]` | Chunked download (`.part` file until complete). |
+| `rdbg put <session> <local> <remote>` | Chunked upload. Creates parent directories. |
+| `rdbg cleanup <session>` | Kill child processes and PTYs, scrub history, remove the agent and revoke the target. Prints a report. |
+| `rdbg down [--force]` | Stop the relay and cloudflared. Refuses while sessions are connected unless `--force`. |
 | `rdbg serve --key K [--psk P] [--public-url URL]` | Relay only (container mode, bring your own cloudflared). |
+| `rdbg mcp` | MCP stdio server. |
 
-## Cleanup semantics
+## Cleanup
 
-`rdbg cleanup <session>` sends a `cleanup` message; the agent then:
+`rdbg cleanup <session>` makes the agent:
 
-1. kills every child process it started (process group / `taskkill /T`) and every PTY;
-2. scrubs shell history files for lines containing the target key, derived id, the tunnel
+1. kill every child process it started (process group / `taskkill /T`) and every PTY;
+2. scrub shell history lines that contain the target key, the derived id, the tunnel
    hostname, `/.rdbg-`, `rdbg connect` or `rdbg up`:
    - Unix: `$HISTFILE`, `~/.bash_history`, `~/.zsh_history`, `~/.history`,
-     `~/.zsh_sessions/*.history`, `/root/.{bash,zsh}_history` (if readable), fish history
-     (whole `- cmd:` blocks removed);
-   - Windows: PowerShell `ConsoleHost_history.txt` (PS 5.1 and 7, UTF-16 aware). `cmd.exe`
-     keeps no on-disk history;
-3. deletes the downloaded agent and its temp dir (`.rdbg-<token>`): on Unix it unlinks the
-   running binary immediately; on Windows a detached one-shot `cmd.exe` helper waits a
-   second, deletes the exe + dir, then deletes itself;
-4. replies with a report (`removed`, `history_lines`, `killed`) and exits. The relay revokes
-   **that target's** id + key, so its agent is rejected (`/ws/client` 401) while other
-   targets keep working. (The public bootstrap scripts stay reachable; they contain no
-   secrets.)
+     `~/.zsh_sessions/*.history`, `/root/.{bash,zsh}_history` (if readable) and fish history;
+   - Windows: PowerShell `ConsoleHost_history.txt` (PS 5.1 and 7). `cmd.exe` keeps no
+     history on disk;
+3. delete the downloaded agent and its temp directory (`.rdbg-<token>`). On Unix it unlinks
+   the running binary. On Windows a detached `cmd.exe` helper deletes the files and then itself;
+4. reply with a report (`removed`, `history_lines`, `killed`) and exit. The relay then revokes
+   that target's id and key, so the agent is rejected (`/ws/client` 401) while other targets
+   keep working.
 
-If the agent cannot be reached, `rdbg cleanup` still revokes the session and target on the
-relay (the agent process, if it reconnects later, is rejected and self-deletes).
+If the agent can't be reached, `rdbg cleanup` still revokes the session and target on the
+relay. A reconnecting agent is rejected and deletes itself.
 
 Notes:
-- Commands *you* run through `attach` are ordinary interactive-shell commands and are not
-  scrubbed; only the bootstrap/connection artifacts are.
-- `rdbg down --force` with live sessions disconnects them; agents retry for 3 minutes and then
-  self-delete, but history scrubbing does not run — prefer `cleanup` first.
-- Pasting one one-liner on two machines makes them share that target's token + key; cleanup
-  then revokes the token only after the last of those sessions is gone. Use `token add` for
-  truly per-machine revocation.
-- Background processes you start yourself during debugging (e.g. a restarted service) are
-  not tracked by the agent and are left running by `cleanup`; stop them yourself if they
-  were only for the session.
+- Commands you run through `attach` are normal shell commands and are not scrubbed. Only
+  the bootstrap and connection artifacts are.
+- `rdbg down --force` disconnects live sessions. Agents retry for 3 minutes and then
+  self-delete, but history scrubbing does not run, so prefer `cleanup` first.
+- Pasting one one-liner on two machines makes them share a key. The key is revoked only
+  after the last of them is cleaned up. Use `token add` for real per-machine revocation.
+- Background processes you start yourself (for example a restarted service) are not tracked
+  and are left running by `cleanup`.
 
 ## Security model
 
-- **Target key (psk)** (default 6 chars = 36 bits; set `RDBG_KEY_CHARS=22` for a 128-bit
-  key — HKDF expands either to the 256-bit AES key): the only per-target secret. Delivered
-  only by the one-liner you paste (`sh -s -- <key>` / the `$k` variable for the PowerShell
-  short form / scriptblock argument for the cmd.exe form); it is never served by the relay
-  and never appears in the bootstrap scripts. On the target it is passed to the agent
-  through the `RDBG_PSK` environment variable, and the pasted command line is scrubbed from
-  shell history by `cleanup`.
-  **Trade-off:** a 6-char key is meant for tiny one-liners and short-lived, revoked-after-use
-  sessions (`cleanup`/`token rm` kills the key). It is not brute-force resistant: anyone who
-  captures the encrypted frames could enumerate the 2^36 key space offline, so use
-  `RDBG_KEY_CHARS=22` when the E2E guarantee must hold against a network adversary.
-- **Target id** (11 chars, one per target): `base64url(HMAC-SHA256(key, "rdbg-token-v1")[:8])`.
-  Used in the agent WebSocket query (`/ws/client?token=<id>`) and shown by `rdbg token ls`.
-  It is one-way derived from the key, so anyone who sees it (logs, proxies) cannot recover
-  the key; an id alone cannot open a session without the matching key (handshake fails).
-- **Admin key** (128-bit, per `rdbg up`): required for all `/api/*` and `/ws/control`.
-  Stored in `~/.rdbg/state.json` (0600). Admin endpoints additionally reject any request
-  that came through cloudflared (`CF-Connecting-IP` / `X-Forwarded-For` present), so the
-  control plane is not reachable from the internet even with the key.
-- **Frames**: AES-256-GCM, key = HKDF-SHA256(psk, salt=token, info=`rdbg-e2e-v1`), random
-  96-bit nonce per message. Relay↔controller traffic stays on 127.0.0.1 and is plaintext
-  JSON; agent↔relay traffic is always encrypted (plaintext or undecryptable frames are
-  rejected with close code 1008; a wrong key fails the handshake in milliseconds and the
-  agent exits/removes itself).
-- The agent downloads only from the tunnel URL embedded in the bootstrap script; it does
-  not persist anything (no autostart, no services), and it exits on its own if the relay
-  disappears or the token is revoked.
-- The one-liner is remote code execution by design — only paste it on machines you own or
-  are authorized to debug. On Windows, Defender may flag hidden PowerShell/ConPTY activity
-  started this way.
+- **Target key (psk):** the only per-target secret. The default is 6 characters (36 bits).
+  Set `RDBG_KEY_CHARS=22` for a 128-bit key. HKDF expands either to the 256-bit AES key.
+  It is delivered only by the one-liner you paste (`sh -s -- <key>`, the `$k` variable in
+  PowerShell, or a scriptblock argument for cmd.exe). The relay never serves it and it is
+  not in the bootstrap scripts. On the target it reaches the agent through the `RDBG_PSK`
+  environment variable, and `cleanup` scrubs the pasted line from history.
+  **Trade-off:** a 6-character key is meant for tiny one-liners and short-lived sessions that
+  you revoke afterwards. It is not brute-force resistant: someone who captured the encrypted
+  frames could enumerate the 2^36 key space offline. Use `RDBG_KEY_CHARS=22` when the
+  end-to-end guarantee must hold against a network adversary.
+- **Target id** (11 chars): `base64url(HMAC-SHA256(key, "rdbg-token-v1")[:8])`. It appears in
+  the agent WebSocket query (`/ws/client?token=<id>`) and in `rdbg token ls`. It is one-way
+  derived from the key, so seeing it in logs or proxies does not reveal the key, and an id
+  alone cannot open a session.
+- **Admin key** (128-bit, new for each `rdbg up`): required for all `/api/*` and
+  `/ws/control`. Stored in `~/.rdbg/state.json` (mode 0600). Admin endpoints also reject any
+  request that came through cloudflared (`CF-Connecting-IP` or `X-Forwarded-For` present),
+  so the control plane is unreachable from the internet even with the key.
+- **Frames:** AES-256-GCM with a key from HKDF-SHA256(psk, salt = token, info =
+  `rdbg-e2e-v1`) and a random 96-bit nonce per message (`nonce(12) || ciphertext`).
+  Relay-to-controller traffic stays on 127.0.0.1 as plaintext JSON. Agent-to-relay traffic is
+  always encrypted: plaintext or undecryptable frames are closed with code 1008, and a wrong
+  key fails the handshake immediately and the agent removes itself.
+- **What Cloudflare sees:** the generic bootstrap script, the agent binary and encrypted
+  WebSocket frames. Without the key it can neither connect as an agent nor read or forge
+  traffic.
+- **Agent footprint:** it downloads only from the tunnel URL in the bootstrap script, installs
+  no autostart or service, and exits on its own if the relay disappears or the token is revoked.
+- On Windows, Defender may flag hidden PowerShell or ConPTY activity started this way.
 
 ## Platform notes
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
-| bootstrap | `curl …/s \| sh -s -- <key>` (falls back to `wget`) | same | `$k='<key>'; iex(irm …/p)` — from cmd.exe: `powershell -NoP -C "&([scriptblock]::Create((irm …/p)))'<key>'"` |
+| bootstrap | `curl .../s \| sh -s -- <key>` (falls back to `wget`) | same | `$k='<key>'; iex(irm .../p)`. From cmd.exe: `powershell -NoP -C "&([scriptblock]::Create((irm .../p)))'<key>'"` |
 | default exec shell | `bash` if present, else `sh` (`-s sh/zsh/bash/fish/pwsh`) | same | `powershell.exe` (`-s cmd` / `-s pwsh`) |
-| PTY | `creack/pty` | `creack/pty` | ConPTY (Win10 1809+) |
-| history scrub | bash/zsh/fish | bash/zsh/fish + `.zsh_sessions` | PSReadLine (PS5.1 + 7) |
+| PTY | `creack/pty` | `creack/pty` | ConPTY (Windows 10 1809+) |
+| history scrub | bash/zsh/fish | bash/zsh/fish + `.zsh_sessions` | PSReadLine (PS 5.1 + 7) |
 | self-delete | `unlink` while running | same | detached `cmd.exe` helper |
 | agents built | amd64, arm64 (static) | amd64, arm64 | amd64, arm64 |
 
-Windows exec wraps PowerShell so that stdout/stderr are UTF-8, non-terminating errors
-become non-zero exits, and the exit code of the last native command is propagated. ConPTY
-has no EOF on process exit, so the Windows agent watches the shell process and closes the
-pseudoconsole when it exits; the self-delete helper retries `del`/`rmdir` for a few
-seconds because handles can take a moment to close.
+Windows exec wraps PowerShell so that output is UTF-8, non-terminating errors become non-zero
+exits and the exit code of the last native command is propagated. ConPTY gives no EOF when the
+process exits, so the agent watches the shell process and closes the pseudoconsole itself.
 
-Validated end-to-end on Windows 10 x64 (build 19045, PowerShell 5.1): scriptblock
-one-liner, encrypted connect, `info`, default PowerShell + `-s cmd` exec, exit-code
-propagation (native + PowerShell errors), timeout kill, stdin, `get`/`put`, interactive
-`attach` (exit + Ctrl-] detach), `cleanup` (PSReadLine history line scrubbed, exe and temp
-dir removed by the deferred helper, token revoked). macOS is still cross-compiled only.
+Tested end to end on Windows 10 x64 (build 19045, PowerShell 5.1): the scriptblock one-liner,
+encrypted connect, `info`, PowerShell and `-s cmd` exec, exit codes, timeout kill, stdin,
+`get`/`put`, interactive `attach`, and `cleanup`. macOS is only cross-compiled, not tested.
 Set `RDBG_LOG=<path>` in the agent environment to capture agent-side logs.
 
 ## Container mode (hosted relay)
 
 ```bash
-cp .env.example .env   # set RDBG_ADMIN_KEY, RDBG_PSK (openssl rand -hex 24)
+cp .env.example .env   # set RDBG_ADMIN_KEY and RDBG_PSK (e.g. openssl rand -hex 24)
 docker compose up -d --build
 docker compose logs cloudflared | grep trycloudflare   # public hostname
 
-# controller on the host talks to the published 127.0.0.1:8787 port:
-export RDBG_ADMIN_KEY=… RDBG_PORT=8787
-./rdbg ls
-./rdbg token add win-pc        # extra targets work the same (relay stores them in memory)
+# the controller on the host talks to the published 127.0.0.1:8787 port:
+export RDBG_ADMIN_KEY=... RDBG_PORT=8787
+rdbg ls
+rdbg token add win-pc        # extra targets work the same (the relay keeps them in memory)
 
 # default target one-liners (key from .env):
 #   curl -fsSL https://<host>/s|sh -s -- <RDBG_PSK>
 #   $k='<RDBG_PSK>';iex(irm https://<host>/p)
 ```
 
-Set `RDBG_PUBLIC_URL=https://<host>` in `.env` to make the container print complete
-one-liners in its logs.
+Set `RDBG_PUBLIC_URL=https://<host>` in `.env` so the container logs print complete one-liners.
 
 For a stable hostname, replace the `cloudflared` service command with your named tunnel
-(`tunnel --no-autoupdate run --token <TUNNEL_TOKEN>` with ingress pointing at
-`http://rdbg:8787`) and use `--hostname` only with the native `rdbg up` flow.
-
-Note: with compose the relay publishes `127.0.0.1:8787`; `rdbg down` is not used — stop
-with `docker compose down`.
+(`tunnel --no-autoupdate run --token <TUNNEL_TOKEN>`, with ingress pointing at
+`http://rdbg:8787`). With compose, stop everything with `docker compose down` (not `rdbg down`).
+Keep `.env` out of git; it is already in `.gitignore`.
 
 ## Source layout
 
 | file | role |
 |---|---|
-| `main.go` | CLI dispatch + help |
+| `main.go` | CLI dispatch and help |
 | `protocol.go` | `Msg` envelope, sysinfo struct, base64 helpers |
 | `crypto.go` | HKDF-SHA256, AES-256-GCM frame seal/open |
-| `frame.go` | `frameConn`: encrypted/unencrypted WebSocket framing |
-| `relay.go` | HTTP/WS relay, session + target registry, token API, bootstrap scripts (`shScript`, `psScript`), embedded `dist/` |
+| `frame.go` | `frameConn`: encrypted and unencrypted WebSocket framing |
+| `relay.go` | HTTP/WS relay, session and target registry, token API, bootstrap scripts, embedded `dist/` |
 | `host.go` | `up` / `serve` / `down`, state file, cloudflared launcher, banners |
 | `controller.go` | `ls` / `info` / `exec` / `attach` / `get` / `put` / `cleanup` / `token` |
-| `client.go` | agent: connect/reconnect loop, exec, pty, file transfer, cleanup |
-| `mcp.go` | `rdbg mcp`: MCP stdio server (tools: ls/info/exec/get/put/cleanup/token_add/up) |
-| `pty_unix.go`, `pty_windows.go` | PTY + shell invocation + process-tree kill per OS |
-| `history.go`, `history_{unix,windows}.go` | history scrubbing |
+| `client.go` | agent: connect/reconnect loop, exec, PTY, file transfer, cleanup |
+| `mcp.go` | `rdbg mcp`: MCP stdio server |
+| `pty_unix.go`, `pty_windows.go` | PTY, shell invocation and process-tree kill per OS |
+| `history*.go` | history scrubbing |
 | `sysinfo_{unix,windows}.go` | `info` payload |
-| `remove_{unix,windows}.go`, `resize_{unix,windows}.go` | self-delete, SIGWINCH, detach/spawn |
-| `build.sh`, `Dockerfile`, `docker-compose.yml` | cross-compile + container packaging |
+| `remove_*.go`, `resize_*.go` | self-delete, SIGWINCH, detach/spawn |
+| `build.sh`, `Dockerfile`, `docker-compose.yml` | cross-compile and container packaging |
 
 ## Limitations / ideas
 
-- Single relay per state file; targets live in the relay's memory (a relay restart drops
-  them — restart `rdbg up`).
-- Interactive `attach` requires a local terminal; use `exec` from an AI agent.
-- Quick-tunnel hostnames change on each `rdbg up` and can take up to ~a minute to
-  resolve in DNS; the agent retries automatically. Use `--hostname` with a named tunnel
-  for stable URLs.
+- One relay per state file. Targets live in the relay's memory, so a relay restart drops
+  them; run `rdbg up` again.
+- `attach` needs a local terminal. From an AI agent use `exec`.
+- Quick-tunnel hostnames change on every `rdbg up` and can take up to a minute to resolve;
+  the agent retries automatically. Use `--hostname` with a named tunnel for a stable URL.
 - Cloudflared quick tunnels are bandwidth-limited and may throttle large transfers.
-- Possible next steps: per-session command audit log, optional token expiry, and
-  persisting targets to disk across relay restarts.
+- Possible next steps: a per-session command audit log, optional token expiry, and saving
+  targets to disk across relay restarts.
