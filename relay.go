@@ -674,10 +674,16 @@ if ! "$bin" version >/dev/null 2>&1; then
   exit 1
 fi
 if command -v nohup >/dev/null 2>&1; then
-  RDBG_PSK="$RDBG_PSK" nohup "$bin" connect --server "$RDBG_BASE" >>"$dir/client.log" 2>&1 &
+  set -- nohup
 else
-  RDBG_PSK="$RDBG_PSK" "$bin" connect --server "$RDBG_BASE" >>"$dir/client.log" 2>&1 &
+  set --
 fi
+# Low-RAM routers (e.g. 64 MB): keep the Go runtime's heap limit tight.
+mem_kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+if [ "${mem_kb:-0}" -lt 262144 ] 2>/dev/null; then
+  export GOMEMLIMIT=10MiB GOGC=50
+fi
+RDBG_PSK="$RDBG_PSK" "$@" "$bin" connect --server "$RDBG_BASE" >>"$dir/client.log" 2>&1 &
 pid=$!
 sleep 2
 if grep -q "connected to" "$dir/client.log" 2>/dev/null; then
