@@ -147,7 +147,8 @@ Components:
 - **Relay** (`/ws/client`, `/ws/control`, `/api/*`, `/s`, `/p`, `/bin/...`): keeps the target
   registry (id + key + label), authenticates agents, decrypts their frames and bridges them
   to the controller. It serves the public bootstrap scripts (`/s` shell, `/p` PowerShell,
-  no secrets) and embeds the 6 agent binaries at `/bin/<os>/<arch>`.
+  no secrets) and embeds the 9 agent binaries at `/bin/<os>/<arch>` (linux/darwin/windows
+  amd64+arm64, plus linux arm, mips, mipsle for routers/OpenWrt).
 - **Agent** (`rdbg connect`): runs commands with `sh -c` on Unix (bash/zsh/sh selectable)
   or PowerShell on Windows (`cmd`, `pwsh` selectable). It streams stdout/stderr, returns
   exit codes and kills the process group on timeout. PTY sessions use `creack/pty` on Unix
