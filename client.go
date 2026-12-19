@@ -44,6 +44,9 @@ type client struct {
 	wmu sync.Mutex
 	fc  *frameConn
 
+	watchPid  int
+	watchOnce sync.Once
+
 	mu      sync.Mutex
 	procs   map[int]*procHandle
 	ptys    map[string]ptySession
@@ -55,6 +58,7 @@ func cmdConnect(args []string) int {
 	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
 	server := fs.String("server", os.Getenv("RDBG_SERVER"), "relay base URL, e.g. https://xxx.trycloudflare.com")
 	psk := fs.String("psk", os.Getenv("RDBG_PSK"), "target key (from the one-liner)")
+	watch := fs.Int("watch-pid", 0, "clean up when this PID exits (Windows: the PowerShell that ran the one-liner)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -68,6 +72,7 @@ func cmdConnect(args []string) int {
 		fmt.Fprintln(os.Stderr, "rdbg connect:", err)
 		return 1
 	}
+	c.watchPid = *watch
 	if lp := os.Getenv("RDBG_LOG"); lp != "" {
 		if f, err := os.OpenFile(lp, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
 			log.SetOutput(f)
@@ -119,6 +124,43 @@ func (c *client) reply(m Msg) {
 	c.wmu.Unlock()
 	if fc != nil {
 		_ = fc.send(m)
+	}
+}
+
+// armWatchers ties the agent's lifetime to the terminal the one-liner was pasted in.
+// Unix: auto-detects a controlling terminal and watches its session leader.
+// Windows: watches the --watch-pid passed by the PowerShell bootstrap.
+// Without a terminal (scripts, cron, non-interactive ssh) nothing is armed.
+func (c *client) armWatchers() {
+	c.watchOnce.Do(func() {
+		if c.watchPid > 0 {
+			if watchPid(c.watchPid, func() { c.autoCleanup("watched process exited") }) {
+				log.Printf("watching pid %d; will clean up when it exits", c.watchPid)
+			}
+			return
+		}
+		if startTerminalWatch(func() { c.autoCleanup("terminal closed") }) {
+			log.Printf("watching terminal session; will clean up when the terminal closes")
+		}
+	})
+}
+
+// autoCleanup runs the normal cleanup path (kill children, delete the agent binary,
+// notify the relay so the target key is revoked) without a controller request.
+func (c *client) autoCleanup(reason string) {
+	c.mu.Lock()
+	already := c.cleaned
+	c.mu.Unlock()
+	if already {
+		return
+	}
+	log.Printf("auto cleanup: %s", reason)
+	c.doCleanup(&Msg{Type: "cleanup"})
+	c.wmu.Lock()
+	fc := c.fc
+	c.wmu.Unlock()
+	if fc != nil {
+		fc.ws.close()
 	}
 }
 
@@ -183,6 +225,7 @@ func (c *client) run() {
 		c.fc = fc
 		c.wmu.Unlock()
 		lastOK = time.Now()
+		c.armWatchers()
 		stop := make(chan struct{})
 		go func() {
 			t := time.NewTicker(20 * time.Second)
@@ -520,6 +563,10 @@ func (c *client) finishPut(id string, ok bool, emsg string) {
 
 func (c *client) doCleanup(m *Msg) {
 	c.mu.Lock()
+	if c.cleaned {
+		c.mu.Unlock()
+		return
+	}
 	var killed []int
 	for pid, p := range c.procs {
 		killed = append(killed, pid)
@@ -535,13 +582,14 @@ func (c *client) doCleanup(m *Msg) {
 	}
 	c.cleaned = true
 	c.mu.Unlock()
-	hist := cleanHistory(needlesFor(c))
+	// Only the agent itself is cleaned up: child processes, the agent binary, and
+	// (on the relay) the target key. Shell history and the temp dir stay untouched.
 	removed, deferred := c.removeSelf()
 	note := ""
 	if deferred {
-		note = "self-delete scheduled via a short-lived cmd.exe helper"
+		note = "agent binary delete scheduled via a short-lived cmd.exe helper"
 	}
-	c.reply(Msg{Type: "cleanup_report", ID: m.ID, OK: boolPtr(true), Killed: killed, Removed: removed, History: hist, Message: note})
+	c.reply(Msg{Type: "cleanup_report", ID: m.ID, OK: boolPtr(true), Killed: killed, Removed: removed, Message: note})
 	time.Sleep(300 * time.Millisecond)
 }
 
@@ -555,18 +603,4 @@ func currentUser() string {
 		}
 	}
 	return "unknown"
-}
-
-func needlesFor(c *client) []string {
-	ns := []string{"/.rdbg-", "rdbg connect", "rdbg up"}
-	if len(c.token) >= 8 {
-		ns = append(ns, c.token)
-	}
-	if len(c.psk) >= 8 { // short keys would over-match unrelated history lines
-		ns = append(ns, c.psk)
-	}
-	if u, err := url.Parse(c.server); err == nil && u.Hostname() != "" {
-		ns = append(ns, u.Hostname())
-	}
-	return ns
 }

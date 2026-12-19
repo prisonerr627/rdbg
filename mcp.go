@@ -142,7 +142,7 @@ func mcpTools() []map[string]any {
 		},
 		{
 			"name":        "rdbg_cleanup",
-			"description": "Finish a debug session: kills child processes, scrubs shell-history lines that mention the session, deletes the downloaded agent and its temp dir, and revokes that target's key. Always call this when done debugging a session.",
+			"description": "Finish a debug session: kills the agent's child processes, deletes the agent binary, and revokes that target's key. Shell history and the temp dir are left untouched. Call this when done debugging a session.",
 			"inputSchema": obj(map[string]any{"session": str("session id from rdbg_ls")}, "session"),
 		},
 		{

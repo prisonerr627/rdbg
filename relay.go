@@ -654,7 +654,13 @@ $exe = Join-Path $dir 'rdbg.exe'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Invoke-WebRequest -UseBasicParsing -Uri ($base + '/bin/windows/' + $arch) -OutFile $exe
 $env:RDBG_PSK = $key
-Start-Process -FilePath $exe -ArgumentList @('connect','--server',$base) -WindowStyle Hidden
+$cargs = @('connect','--server',$base)
+# Tie the agent's lifetime to this PowerShell window: closing it triggers cleanup.
+# (When the one-liner is run through a transient "-c" wrapper we cannot watch it.)
+$wpid = $PID
+if ([Environment]::CommandLine -match ' -c') { $wpid = 0 }
+if ($wpid) { $cargs += @('--watch-pid', "$wpid") }
+Start-Process -FilePath $exe -ArgumentList $cargs -WindowStyle Hidden
 Write-Output 'rdbg: agent running'
 `, base)
 }

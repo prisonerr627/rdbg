@@ -702,9 +702,6 @@ func cmdCleanup(args []string) int {
 			if len(m.Removed) > 0 {
 				fmt.Printf("  removed: %s\n", strings.Join(m.Removed, ", "))
 			}
-			if m.History > 0 {
-				fmt.Printf("  history entries removed: %d\n", m.History)
-			}
 			if len(m.Killed) > 0 {
 				fmt.Printf("  killed pids: %v\n", m.Killed)
 			}

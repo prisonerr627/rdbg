@@ -91,9 +91,9 @@ func usage(w io.Writer) {
   rdbg put <session> <local-path> <remote-path>
         Upload a file to the remote machine.
   rdbg cleanup <session>
-        Kill child processes, scrub shell-history entries that mention this
-        session, delete the downloaded agent and its temp dir, and revoke that
-        target's token.
+        Finish the session: kill the agent's child processes, delete the agent
+        binary, and revoke that target's key. Shell history and the temp dir
+        are left untouched.
   rdbg down [--force]
         Stop the relay and tunnel (refuses while sessions are connected).
   rdbg serve [--port 8787] [--bind 0.0.0.0] [--key K] [--psk P] [--public-url URL]

@@ -39,7 +39,6 @@ type Msg struct {
 	DurationMS int64    `json:"duration_ms,omitempty"`
 	Removed    []string `json:"removed,omitempty"`
 	Killed     []int    `json:"killed,omitempty"`
-	History    int      `json:"history_lines,omitempty"`
 	Info       *SysInfo `json:"info,omitempty"`
 }
 

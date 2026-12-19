@@ -103,7 +103,7 @@ Or add it to a project's `.mcp.json` (Claude Code):
   For a named tunnel: `rdbg up --hostname debug.example.com`.
 - `rdbg ls` lists sessions. Then `rdbg info <id>`, `rdbg exec <id> "command"`,
   `rdbg get|put <id> ...`. `rdbg attach <id>` is interactive and needs a TTY.
-- When done: `rdbg cleanup <id>` (scrubs the target and revokes its key), then `rdbg down`.
+- When done: `rdbg cleanup <id>` (kills the agent's children, deletes the agent binary, revokes its key), then `rdbg down`.
 - Only paste the one-liner on machines the user owns.
 ```
 
@@ -171,36 +171,41 @@ Components:
 | `rdbg attach [-s shell] <session>` | Interactive PTY. Resize is forwarded. `Ctrl-]` detaches and closes the remote shell. |
 | `rdbg get <session> <remote> [local]` | Chunked download (`.part` file until complete). |
 | `rdbg put <session> <local> <remote>` | Chunked upload. Creates parent directories. |
-| `rdbg cleanup <session>` | Kill child processes and PTYs, scrub history, remove the agent and revoke the target. Prints a report. |
+| `rdbg cleanup <session>` | Finish the session: kill the agent's child processes and PTYs, delete the agent binary, revoke the target key. Shell history and the temp dir are left untouched. Prints a report. |
 | `rdbg down [--force]` | Stop the relay and cloudflared. Refuses while sessions are connected unless `--force`. |
 | `rdbg serve --key K [--psk P] [--public-url URL]` | Relay only (container mode, bring your own cloudflared). |
 | `rdbg mcp` | MCP stdio server. |
 
 ## Cleanup
 
-`rdbg cleanup <session>` makes the agent:
+`rdbg cleanup <session>` finishes a session. It is deliberately limited to removing the agent
+itself — it does not touch shell history or the temp dir:
 
-1. kill every child process it started (process group / `taskkill /T`) and every PTY;
-2. scrub shell history lines that contain the target key, the derived id, the tunnel
-   hostname, `/.rdbg-`, `rdbg connect` or `rdbg up`:
-   - Unix: `$HISTFILE`, `~/.bash_history`, `~/.zsh_history`, `~/.history`,
-     `~/.zsh_sessions/*.history`, `/root/.{bash,zsh}_history` (if readable) and fish history;
-   - Windows: PowerShell `ConsoleHost_history.txt` (PS 5.1 and 7). `cmd.exe` keeps no
-     history on disk;
-3. delete the downloaded agent and its temp directory (`.rdbg-<token>`). On Unix it unlinks
-   the running binary. On Windows a detached `cmd.exe` helper deletes the files and then itself;
-4. reply with a report (`removed`, `history_lines`, `killed`) and exit. The relay then revokes
-   that target's id and key, so the agent is rejected (`/ws/client` 401) while other targets
-   keep working.
+1. kills every child process the agent started (process group / `taskkill /T`) and every PTY;
+2. deletes the agent binary. On Unix the running binary is unlinked. On Windows a detached
+   `cmd.exe` helper waits for the exit, deletes the `.exe` (with retries) and then itself;
+3. replies with a report (`removed`, `killed`) and exits. The relay then revokes that target's
+   id and key, so the agent is rejected (`/ws/client` 401) while other targets keep working.
+
+**Terminal-bound lifetime:** the agent is tied to the terminal the one-liner was pasted in.
+When that terminal closes (Unix: the controlling terminal's session leader — the interactive
+shell — exits; Windows: the PowerShell process that ran the one-liner exits), the agent runs
+the same cleanup by itself: kills its children/PTYs, deletes its binary, and notifies the
+relay so the target key is revoked. Running the one-liner without a terminal (script, cron,
+service, non-interactive `ssh host '…'`) does not arm this — the agent keeps running until
+`rdbg cleanup`. On Windows the cmd.exe scriptblock form (transient PowerShell) does not arm it
+either; use the short PowerShell form.
+
+Left in place on purpose: the shell history (the pasted one-liner stays in history if the shell
+saved it) and the temp dir `.rdbg-<key>` (it may still hold `client.log`). Delete those yourself
+if you want them gone.
 
 If the agent can't be reached, `rdbg cleanup` still revokes the session and target on the
-relay. A reconnecting agent is rejected and deletes itself.
+relay. A reconnecting agent is rejected and deletes its binary.
 
 Notes:
-- Commands you run through `attach` are normal shell commands and are not scrubbed. Only
-  the bootstrap and connection artifacts are.
-- `rdbg down --force` disconnects live sessions. Agents retry for 3 minutes and then
-  self-delete, but history scrubbing does not run, so prefer `cleanup` first.
+- `rdbg down --force` disconnects live sessions. Agents retry for 3 minutes and then delete
+  their binary, so prefer `cleanup` first.
 - Pasting one one-liner on two machines makes them share a key. The key is revoked only
   after the last of them is cleaned up. Use `token add` for real per-machine revocation.
 - Background processes you start yourself (for example a restarted service) are not tracked
@@ -213,7 +218,7 @@ Notes:
   It is delivered only by the one-liner you paste (`sh -s -- <key>`, the `$k` variable in
   PowerShell, or a scriptblock argument for cmd.exe). The relay never serves it and it is
   not in the bootstrap scripts. On the target it reaches the agent through the `RDBG_PSK`
-  environment variable, and `cleanup` scrubs the pasted line from history.
+  environment variable. Shell history is not modified by `cleanup`.
   **Trade-off:** a 6-character key is meant for tiny one-liners and short-lived sessions that
   you revoke afterwards. It is not brute-force resistant: someone who captured the encrypted
   frames could enumerate the 2^36 key space offline. Use `RDBG_KEY_CHARS=22` when the
@@ -245,8 +250,8 @@ Notes:
 | bootstrap | `curl .../s \| sh -s -- <key>` (falls back to `wget`) | same | `$k='<key>'; iex(irm .../p)`. From cmd.exe: `powershell -NoP -C "&([scriptblock]::Create((irm .../p)))'<key>'"` |
 | default exec shell | `bash` if present, else `sh` (`-s sh/zsh/bash/fish/pwsh`) | same | `powershell.exe` (`-s cmd` / `-s pwsh`) |
 | PTY | `creack/pty` | `creack/pty` | ConPTY (Windows 10 1809+) |
-| history scrub | bash/zsh/fish | bash/zsh/fish + `.zsh_sessions` | PSReadLine (PS 5.1 + 7) |
 | self-delete | `unlink` while running | same | detached `cmd.exe` helper |
+| terminal-bound cleanup | pty session leader (`/dev/tty` + `getsid`) | same | `--watch-pid` of the PowerShell that ran the one-liner |
 | agents built | amd64, arm64 (static) | amd64, arm64 | amd64, arm64 |
 
 Windows exec wraps PowerShell so that output is UTF-8, non-terminating errors become non-zero
@@ -296,9 +301,8 @@ Keep `.env` out of git; it is already in `.gitignore`.
 | `client.go` | agent: connect/reconnect loop, exec, PTY, file transfer, cleanup |
 | `mcp.go` | `rdbg mcp`: MCP stdio server |
 | `pty_unix.go`, `pty_windows.go` | PTY, shell invocation and process-tree kill per OS |
-| `history*.go` | history scrubbing |
 | `sysinfo_{unix,windows}.go` | `info` payload |
-| `remove_*.go`, `resize_*.go` | self-delete, SIGWINCH, detach/spawn |
+| `remove_{unix,windows}.go`, `resize_{unix,windows}.go` | self-delete (binary only), SIGWINCH, detach/spawn |
 | `build.sh`, `Dockerfile`, `docker-compose.yml` | cross-compile and container packaging |
 
 ## Limitations / ideas
