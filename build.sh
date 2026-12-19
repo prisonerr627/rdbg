@@ -14,20 +14,18 @@ touch dist/.keep
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# os/arch/goarm (empty goarm unless needed)
-builds="linux/amd64/ linux/arm64/ linux/arm/7 linux/mipsle/ linux/mips/ darwin/amd64/ darwin/arm64/ windows/amd64/ windows/arm64/"
+# os/arch/goarm/gomips (empty when not needed). MIPS uses GOMIPS=softfloat so the binary
+# also runs on router SoCs without a hardware FPU (e.g. 24Kc).
+builds="linux/amd64// linux/arm64// linux/arm/7/ linux/mipsle//softfloat linux/mips//softfloat darwin/amd64// darwin/arm64// windows/amd64// windows/arm64//"
 for b in $builds; do
-  IFS=/ read -r goos goarch goarm <<<"$b"
+  IFS=/ read -r goos goarch goarm gomips <<<"$b"
   ext=""
   [ "$goos" = windows ] && ext=".exe"
-  echo "building agent ${goos}/${goarch}${goarm:+ (GOARM=$goarm)}"
-  if [ -n "$goarm" ]; then
-    GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" \
-      -o "$TMP/rdbg-${goos}-${goarch}${ext}" .
-  else
-    GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" \
-      -o "$TMP/rdbg-${goos}-${goarch}${ext}" .
-  fi
+  envs="GOOS=$goos GOARCH=$goarch CGO_ENABLED=0"
+  [ -n "$goarm" ] && envs="$envs GOARM=$goarm"
+  [ -n "$gomips" ] && envs="$envs GOMIPS=$gomips"
+  echo "building agent ${goos}/${goarch}${goarm:+ (GOARM=$goarm)}${gomips:+ (GOMIPS=$gomips)}"
+  env $envs go build -trimpath -ldflags "$LDFLAGS" -o "$TMP/rdbg-${goos}-${goarch}${ext}" .
 done
 
 mkdir -p dist

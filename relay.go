@@ -625,16 +625,17 @@ case "$arch" in
   aarch64|arm64) arch=arm64;;
   armv7l|armv7|armv8l|arm) arch=arm;;
   mips|mipsel)
-    # Linux reports "mips" for both endiannesses. On OpenWrt opkg knows the target
-    # arch; otherwise read the ELF EI_DATA byte of /bin/sh (1 = little, 2 = big).
-    if command -v opkg >/dev/null 2>&1 && opkg print-architecture 2>/dev/null | grep -q mipsel; then
-      arch=mipsle
-    elif command -v opkg >/dev/null 2>&1 && opkg print-architecture 2>/dev/null | grep -q mips; then
-      arch=mips
-    else
-      e=$( (od -An -tu1 -j5 -N1 /bin/sh 2>/dev/null || hexdump -s 5 -n 1 -d /bin/sh 2>/dev/null) | tr -cd '0-9')
-      if [ "$e" = "1" ]; then arch=mipsle; else arch=mips; fi
-    fi;;
+    # Linux reports "mips" for both endiannesses. OpenWrt's /etc/openwrt_release carries
+    # the real target (mipsel_24kc vs mips_24kc); otherwise read the ELF EI_DATA byte of
+    # /bin/sh (1 = little, 2 = big). The downloaded binary is smoke-tested below anyway.
+    da=$(grep -m1 '^DISTRIB_ARCH=' /etc/openwrt_release 2>/dev/null | cut -d"'" -f2)
+    case "$da" in
+      mipsel*) arch=mipsle;;
+      mips*) arch=mips;;
+      *)
+        e=$( (od -An -tu1 -j5 -N1 /bin/sh 2>/dev/null || hexdump -s 5 -n 1 -d /bin/sh 2>/dev/null) | tr -cd '0-9')
+        if [ "$e" = "1" ]; then arch=mipsle; else arch=mips; fi;;
+    esac;;
   *) echo "rdbg: unsupported arch: $arch" >&2; exit 1;;
 esac
 dir="${TMPDIR:-/tmp}/.rdbg-$RDBG_PSK"
@@ -657,6 +658,21 @@ dl() { # dl <url> <out>
 }
 dl "$url" "$bin"
 chmod 700 "$bin"
+# Smoke-test the downloaded agent: a wrong-arch/endian binary fails with ENOEXEC (or
+# SIGILL on no-FPU CPUs). For MIPS, retry the other endianness once.
+if ! "$bin" version >/dev/null 2>&1; then
+  alt=""
+  if [ "$arch" = mips ]; then alt=mipsle; elif [ "$arch" = mipsle ]; then alt=mips; fi
+  if [ -n "$alt" ]; then
+    echo "rdbg: $arch agent did not run on this system; retrying $alt" >&2
+    dl "$RDBG_BASE/bin/$os/$alt" "$bin"
+    chmod 700 "$bin"
+  fi
+fi
+if ! "$bin" version >/dev/null 2>&1; then
+  echo "rdbg: the agent for $os/$arch cannot run on this system" >&2
+  exit 1
+fi
 if command -v nohup >/dev/null 2>&1; then
   RDBG_PSK="$RDBG_PSK" nohup "$bin" connect --server "$RDBG_BASE" >>"$dir/client.log" 2>&1 &
 else
