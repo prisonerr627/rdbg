@@ -632,11 +632,21 @@ dir="${TMPDIR:-/tmp}/.rdbg-$RDBG_PSK"
 mkdir -p "$dir"
 bin="$dir/rdbg"
 url="$RDBG_BASE/bin/$os/$arch"
-if command -v curl >/dev/null 2>&1; then
-  curl -fsSL "$url" -o "$bin"
-else
-  wget -qO "$bin" "$url"
-fi
+dl() { # dl <url> <out>
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$1" -o "$2"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$2" "$1"
+  elif command -v uclient-fetch >/dev/null 2>&1; then
+    uclient-fetch -q -O "$2" "$1"
+  elif command -v busybox >/dev/null 2>&1; then
+    busybox wget -qO "$2" "$1"
+  else
+    echo "rdbg: no download tool found (curl, wget, uclient-fetch or busybox)" >&2
+    exit 1
+  fi
+}
+dl "$url" "$bin"
 chmod 700 "$bin"
 if command -v nohup >/dev/null 2>&1; then
   RDBG_PSK="$RDBG_PSK" nohup "$bin" connect --server "$RDBG_BASE" >>"$dir/client.log" 2>&1 &
