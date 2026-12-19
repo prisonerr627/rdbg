@@ -1,0 +1,6 @@
+# Don't send locally built binaries or local state into the build context.
+rdbg
+dist/rdbg-*
+dist/*.exe
+.env
+.git

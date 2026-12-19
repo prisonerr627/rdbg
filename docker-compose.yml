@@ -1,0 +1,26 @@
+services:
+  rdbg:
+    build: .
+    command: ["serve", "--bind", "0.0.0.0", "--port", "8787"]
+    environment:
+      RDBG_ADMIN_KEY: ${RDBG_ADMIN_KEY:?set RDBG_ADMIN_KEY in .env}
+      RDBG_PSK: ${RDBG_PSK:?set RDBG_PSK in .env}
+      RDBG_PUBLIC_URL: ${RDBG_PUBLIC_URL:-}
+    ports:
+      - "127.0.0.1:8787:8787"
+    restart: unless-stopped
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    command: ["tunnel", "--no-autoupdate", "--url", "http://rdbg:8787"]
+    depends_on:
+      - rdbg
+    restart: unless-stopped
+
+# Explicit private subnet: isolated from other projects and immune to a host whose
+# default Docker address pools are exhausted.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.200.87.0/24

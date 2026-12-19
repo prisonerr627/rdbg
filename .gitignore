@@ -1,0 +1,4 @@
+/rdbg
+/dist/rdbg-*
+/dist/*.exe
+/.env
