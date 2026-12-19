@@ -625,10 +625,16 @@ case "$arch" in
   aarch64|arm64) arch=arm64;;
   armv7l|armv7|armv8l|arm) arch=arm;;
   mips|mipsel)
-    # Linux reports "mips" for both endiannesses; the ELF EI_DATA byte of /bin/sh tells
-    # which one (1 = little-endian -> mipsle, 2 = big-endian -> mips).
-    e=$( (od -An -tu1 -j5 -N1 /bin/sh 2>/dev/null || hexdump -s 5 -n 1 -d /bin/sh 2>/dev/null) | tr -cd '0-9')
-    if [ "$e" = "1" ]; then arch=mipsle; else arch=mips; fi;;
+    # Linux reports "mips" for both endiannesses. On OpenWrt opkg knows the target
+    # arch; otherwise read the ELF EI_DATA byte of /bin/sh (1 = little, 2 = big).
+    if command -v opkg >/dev/null 2>&1 && opkg print-architecture 2>/dev/null | grep -q mipsel; then
+      arch=mipsle
+    elif command -v opkg >/dev/null 2>&1 && opkg print-architecture 2>/dev/null | grep -q mips; then
+      arch=mips
+    else
+      e=$( (od -An -tu1 -j5 -N1 /bin/sh 2>/dev/null || hexdump -s 5 -n 1 -d /bin/sh 2>/dev/null) | tr -cd '0-9')
+      if [ "$e" = "1" ]; then arch=mipsle; else arch=mips; fi
+    fi;;
   *) echo "rdbg: unsupported arch: $arch" >&2; exit 1;;
 esac
 dir="${TMPDIR:-/tmp}/.rdbg-$RDBG_PSK"
@@ -656,7 +662,16 @@ if command -v nohup >/dev/null 2>&1; then
 else
   RDBG_PSK="$RDBG_PSK" "$bin" connect --server "$RDBG_BASE" >>"$dir/client.log" 2>&1 &
 fi
-echo "rdbg: agent running (pid $!)"
+pid=$!
+sleep 2
+if grep -q "connected to" "$dir/client.log" 2>/dev/null; then
+  echo "rdbg: agent running (pid $pid)"
+elif [ -s "$dir/client.log" ]; then
+  echo "rdbg: agent started (pid $pid) but has not connected yet; log so far:" >&2
+  tail -n 4 "$dir/client.log" >&2
+else
+  echo "rdbg: agent running (pid $pid)"
+fi
 `, base)
 }
 

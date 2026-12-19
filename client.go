@@ -225,6 +225,7 @@ func (c *client) run() {
 		c.fc = fc
 		c.wmu.Unlock()
 		lastOK = time.Now()
+		log.Printf("connected to %s as %s (%s/%s)", c.server, c.token, runtime.GOOS, runtime.GOARCH)
 		c.armWatchers()
 		stop := make(chan struct{})
 		go func() {
