@@ -253,6 +253,7 @@ Notes:
 | self-delete | `unlink` while running | same | detached `cmd.exe` helper |
 | terminal-bound cleanup | pty session leader (`/dev/tty` + `getsid`) | same | `--watch-pid` of the PowerShell that ran the one-liner |
 | agents built | amd64, arm64 (static) | amd64, arm64 | amd64, arm64 |
+| extra Linux agents (routers / OpenWrt) | arm (v7), mips, mipsle | — | — |
 
 Windows exec wraps PowerShell so that output is UTF-8, non-terminating errors become non-zero
 exits and the exit code of the last native command is propagated. ConPTY gives no EOF when the

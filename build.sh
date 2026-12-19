@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Cross-compiles the rdbg agent for Linux/macOS/Windows (amd64+arm64), embeds all of
-# them into the host binary, and writes ./rdbg.
+# Cross-compiles the rdbg agent for Linux/macOS/Windows (amd64+arm64, plus ARMv7 and
+# MIPS for routers like OpenWrt), embeds all of them into the host binary, and writes ./rdbg.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -14,14 +14,20 @@ touch dist/.keep
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-for goos in linux darwin windows; do
-  for goarch in amd64 arm64; do
-    ext=""
-    [ "$goos" = windows ] && ext=".exe"
-    echo "building agent ${goos}/${goarch}"
+# os/arch/goarm (empty goarm unless needed)
+builds="linux/amd64/ linux/arm64/ linux/arm/7 linux/mipsle/ linux/mips/ darwin/amd64/ darwin/arm64/ windows/amd64/ windows/arm64/"
+for b in $builds; do
+  IFS=/ read -r goos goarch goarm <<<"$b"
+  ext=""
+  [ "$goos" = windows ] && ext=".exe"
+  echo "building agent ${goos}/${goarch}${goarm:+ (GOARM=$goarm)}"
+  if [ -n "$goarm" ]; then
+    GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" \
+      -o "$TMP/rdbg-${goos}-${goarch}${ext}" .
+  else
     GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" \
       -o "$TMP/rdbg-${goos}-${goarch}${ext}" .
-  done
+  fi
 done
 
 mkdir -p dist

@@ -565,7 +565,10 @@ func (rl *Relay) handleBin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	goos, goarch := bits[0], bits[1]
-	if (goos != "linux" && goos != "darwin" && goos != "windows") || (goarch != "amd64" && goarch != "arm64") {
+	okOS := goos == "linux" || goos == "darwin" || goos == "windows"
+	okArch := goarch == "amd64" || goarch == "arm64" ||
+		(goos == "linux" && (goarch == "arm" || goarch == "mips" || goarch == "mipsle"))
+	if !okOS || !okArch {
 		http.NotFound(w, r)
 		return
 	}
@@ -614,7 +617,17 @@ fi
 os=$(uname -s | tr '[:upper:]' '[:lower:]')
 case "$os" in linux|darwin) ;; *) echo "rdbg: unsupported OS: $os" >&2; exit 1;; esac
 arch=$(uname -m)
-case "$arch" in x86_64|amd64) arch=amd64;; aarch64|arm64) arch=arm64;; *) echo "rdbg: unsupported arch: $arch" >&2; exit 1;; esac
+case "$arch" in
+  x86_64|amd64) arch=amd64;;
+  aarch64|arm64) arch=arm64;;
+  armv7l|armv7|armv8l|arm) arch=arm;;
+  mips|mipsel)
+    # Linux reports "mips" for both endiannesses; the ELF EI_DATA byte of /bin/sh tells
+    # which one (1 = little-endian -> mipsle, 2 = big-endian -> mips).
+    e=$( (od -An -tu1 -j5 -N1 /bin/sh 2>/dev/null || hexdump -s 5 -n 1 -d /bin/sh 2>/dev/null) | tr -cd '0-9')
+    if [ "$e" = "1" ]; then arch=mipsle; else arch=mips; fi;;
+  *) echo "rdbg: unsupported arch: $arch" >&2; exit 1;;
+esac
 dir="${TMPDIR:-/tmp}/.rdbg-$RDBG_PSK"
 mkdir -p "$dir"
 bin="$dir/rdbg"
@@ -625,7 +638,11 @@ else
   wget -qO "$bin" "$url"
 fi
 chmod 700 "$bin"
-RDBG_PSK="$RDBG_PSK" nohup "$bin" connect --server "$RDBG_BASE" >>"$dir/client.log" 2>&1 &
+if command -v nohup >/dev/null 2>&1; then
+  RDBG_PSK="$RDBG_PSK" nohup "$bin" connect --server "$RDBG_BASE" >>"$dir/client.log" 2>&1 &
+else
+  RDBG_PSK="$RDBG_PSK" "$bin" connect --server "$RDBG_BASE" >>"$dir/client.log" 2>&1 &
+fi
 echo "rdbg: agent running (pid $!)"
 `, base)
 }
