@@ -476,6 +476,12 @@ func cmdGet(args []string) int {
 		return 1
 	}
 	part := local + ".part"
+	if dir := filepath.Dir(local); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "rdbg get: %v\n", err)
+			return 1
+		}
+	}
 	var f *os.File
 	fail := func(emsg string) int {
 		if f != nil {
