@@ -614,8 +614,11 @@ if [ -z "$RDBG_PSK" ]; then
   echo "rdbg: missing key — use the full one-liner (curl …/s | sh -s -- <key>)" >&2
   exit 2
 fi
-os=$(uname -s | tr '[:upper:]' '[:lower:]')
-case "$os" in linux|darwin) ;; *) echo "rdbg: unsupported OS: $os" >&2; exit 1;; esac
+case "$(uname -s)" in
+  Linux|linux) os=linux;;
+  Darwin|darwin) os=darwin;;
+  *) echo "rdbg: unsupported OS: $(uname -s)" >&2; exit 1;;
+esac
 arch=$(uname -m)
 case "$arch" in
   x86_64|amd64) arch=amd64;;
