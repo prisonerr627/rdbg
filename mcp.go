@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 )
 
@@ -147,12 +148,15 @@ func mcpTools() []map[string]any {
 		},
 		{
 			"name":        "rdbg_token_add",
-			"description": "Create a new per-target key for another machine and return its bootstrap one-liners (Linux/macOS and Windows).",
-			"inputSchema": obj(map[string]any{"label": str("optional unique target name (e.g. win-pc)")}),
+			"description": "Create a new per-target key for another machine and return its bootstrap one-liners (Linux/macOS curl, Windows PowerShell, and OpenWrt/busybox wget — routers usually have no curl). Pass platform=\"openwrt\" to get only the OpenWrt one-liner.",
+			"inputSchema": obj(map[string]any{
+				"label":    str("optional unique target name (e.g. win-pc)"),
+				"platform": str("optional: \"openwrt\" returns only the wget-based OpenWrt one-liner"),
+			}),
 		},
 		{
 			"name":        "rdbg_up",
-			"description": "Start the rdbg relay (idempotent if already running) and print bootstrap one-liners for the 'default' target.",
+			"description": "Start the rdbg relay (idempotent if already running) and print bootstrap one-liners for the 'default' target (Linux/macOS curl, Windows PowerShell, OpenWrt busybox wget).",
 			"inputSchema": obj(map[string]any{
 				"hostname": str("public hostname of an existing cloudflared named tunnel (e.g. debug.example.com)"),
 				"bind":     str("extra bind address for the relay, e.g. tailnet IP 100.x.y.z when the tunnel targets it"),
@@ -237,7 +241,17 @@ func mcpCall(exe, name string, a map[string]any) (string, bool) {
 		if l := mcpArg(a, "label"); l != "" {
 			argv = append(argv, l)
 		}
-		return finishText(runRdbg(exe, argv...))
+		text, code := runRdbg(exe, argv...)
+		if code == 0 {
+			if mcpArg(a, "platform") == "openwrt" {
+				if line := openwrtLiner(text); line != "" {
+					text = line
+				}
+			} else {
+				text = withOpenWRT(text)
+			}
+		}
+		return finishText(text, code)
 	case "rdbg_up":
 		argv := []string{"up"}
 		if h := mcpArg(a, "hostname"); h != "" {
@@ -246,9 +260,34 @@ func mcpCall(exe, name string, a map[string]any) (string, bool) {
 		if b := mcpArg(a, "bind"); b != "" {
 			argv = append(argv, "--bind", b)
 		}
-		return finishText(runRdbg(exe, argv...))
+		text, code := runRdbg(exe, argv...)
+		return finishText(withOpenWRT(text), code)
 	}
 	return "unknown tool: " + name, true
+}
+
+var curlLinerRE = regexp.MustCompile(`curl -fsSL (https?://[^\s|]+)/s\|sh -s -- (\S+)`)
+
+// openwrtLiner turns the Linux curl one-liner from a banner/token output into the
+// OpenWrt/busybox form (routers ship wget/uclient-fetch, rarely curl).
+func openwrtLiner(text string) string {
+	m := curlLinerRE.FindStringSubmatch(text)
+	if m == nil {
+		return ""
+	}
+	url, key := m[1]+"/s", m[2]
+	return fmt.Sprintf("wget -O /tmp/rdbg-boot.sh %s && sh /tmp/rdbg-boot.sh %s\n(no wget? /bin/busybox wget -O /tmp/rdbg-boot.sh %s && sh /tmp/rdbg-boot.sh %s)", url, key, url, key)
+}
+
+// withOpenWRT appends the OpenWrt one-liner block to a banner/token output.
+func withOpenWRT(text string) string {
+	if strings.Contains(text, "OpenWrt") {
+		return text
+	}
+	if line := openwrtLiner(text); line != "" {
+		text += "\n\nOpenWrt (no curl; busybox wget):\n  " + line
+	}
+	return text
 }
 
 func finishText(text string, code int) (string, bool) {
